@@ -1,0 +1,36 @@
+{
+  "url": "http://127.0.0.1:8080/",
+  "viewports": {
+    "desktop": {
+      "width": 1280,
+      "height": 800,
+      "status": 200,
+      "title": "Пауза",
+      "hasCanvas": false,
+      "bodyTextLen": 945,
+      "bodyTextHash": "b483c0782929f02212222d9dfa27366abc21ee48c383a115a022dde5e4ae9b1e",
+      "bodyTextPrefix": "ЛОКАЛЬНАЯ СЕТЬ · UDP Пауза Открытая фраза лежит в датаграмме обы",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview.png"
+    },
+    "mobile": {
+      "width": 390,
+      "height": 844,
+      "status": 200,
+      "title": "Пауза",
+      "hasCanvas": false,
+      "bodyTextLen": 945,
+      "bodyTextHash": "b483c0782929f02212222d9dfa27366abc21ee48c383a115a022dde5e4ae9b1e",
+      "bodyTextPrefix": "ЛОКАЛЬНАЯ СЕТЬ · UDP Пауза Открытая фраза лежит в датаграмме обы",
+      "horizontalOverflow": false,
+      "consoleErrors": [],
+      "pageErrors": [],
+      "screenshot": "/workspace/screenshots/app-builder-preview-mobile.png"
+    }
+  },
+  "brandWarnings": [],
+  "authWarnings": [],
+  "verdictFile": "/workspace/screenshots/app-builder-preview.json"
+}
