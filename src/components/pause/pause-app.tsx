@@ -311,7 +311,7 @@ export function PauseApp() {
         <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between">
           <div className="max-w-2xl">
             <p className="font-mono text-xs tracking-widest text-accent uppercase">локальная сеть · udp</p>
-            <h1 className="mt-2 text-5xl leading-none font-medium text-balance">Пауза</h1>
+            <h1 className="mt-2 text-5xl leading-none font-medium text-balance">CutC-chat</h1>
             <p className="mt-3 max-w-xl text-lg leading-snug text-pretty text-muted">
               Открытая фраза лежит в датаграмме обычным текстом. Скрытая — только в том, сколько тишины между
               пакетами. Длину не указываете ни вы, ни пакет.
