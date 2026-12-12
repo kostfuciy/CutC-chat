@@ -68,3 +68,43 @@ npm run dev
 ```
 
 Откройте [http://localhost:8080](http://localhost:8080). Выложить модель можно на Vercel: импорт репозитория, Node.js 22, команда сборки `npm run build`.
+
+## Запуск сайта у себя
+
+Нужен Node.js 22 и npm.
+
+```bash
+git clone https://github.com/kostfuciy/gem-storm-sage-cinder.git
+cd gem-storm-sage-cinder
+npm install
+npm run dev
+```
+
+Откройте [http://localhost:8080](http://localhost:8080).
+
+Проверка уже собранной версии:
+
+```bash
+npm run build
+npm run preview
+```
+
+Готовая сборка слушает [http://127.0.0.1:8081](http://127.0.0.1:8081). База данных и ключи не нужны: чат живёт только в открытой вкладке.
+
+## Как выложить сайт
+
+Репозиторий собирается под Vercel.
+
+1. На [vercel.com/new](https://vercel.com/new) импортируйте `kostfuciy/gem-storm-sage-cinder`.
+2. Node.js — 22.
+3. Команда сборки: `npm run build`. Команду установки можно оставить `npm install`.
+4. Переменные окружения не задавайте.
+5. Нажмите Deploy и откройте выданный адрес.
+
+Либо из каталога проекта, если установлен [Vercel CLI](https://vercel.com/docs/cli):
+
+```bash
+npm install
+npx vercel
+```
+
