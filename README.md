@@ -75,8 +75,8 @@ npm run dev
 Нужен Node.js 22 и npm.
 
 ```bash
-git clone https://github.com/kostfuciy/gem-storm-sage-cinder.git
-cd gem-storm-sage-cinder
+git clone https://github.com/kostfuciy/CutC-chat
+cd CutC-chat
 npm install
 npm run dev
 ```
@@ -96,7 +96,7 @@ npm run preview
 
 Репозиторий собирается под Vercel.
 
-1. На [vercel.com/new](https://vercel.com/new) импортируйте `kostfuciy/gem-storm-sage-cinder`.
+1. На [vercel.com/new](https://vercel.com/new) импортируйте `kostfuciy/CutC-chat`.
 2. Node.js – 22.
 3. Команда сборки: `npm run build`. Команду установки можно оставить `npm install`.
 4. Переменные окружения не задавайте.
