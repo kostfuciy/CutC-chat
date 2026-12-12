@@ -97,7 +97,7 @@ npm run preview
 Репозиторий собирается под Vercel.
 
 1. На [vercel.com/new](https://vercel.com/new) импортируйте `kostfuciy/gem-storm-sage-cinder`.
-2. Node.js — 22.
+2. Node.js – 22.
 3. Команда сборки: `npm run build`. Команду установки можно оставить `npm install`.
 4. Переменные окружения не задавайте.
 5. Нажмите Deploy и откройте выданный адрес.
