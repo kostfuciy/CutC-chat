@@ -3,7 +3,7 @@ import { AuthProvider } from "@/lib/auth/provider";
 import { PreviewHostBridge } from "@/components/preview-host-bridge";
 import appCss from "../styles.css?url";
 
-const APP_NAME = "Пауза";
+const APP_NAME = "CutC-chat";
 
 export const Route = createRootRoute({
   head: () => ({
