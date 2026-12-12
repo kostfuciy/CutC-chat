@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Terminal chat. Open text is ordinary UDP. The hidden line is the pause between packets.
+"""
+Terminal chat. Open text is ordinary UDP. The hidden line is the pause between packets.
 
 Same shape as icmpchat: both sides name the other host with --peer.
 
