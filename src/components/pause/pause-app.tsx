@@ -1,11 +1,12 @@
 import { useEffect, useRef, useState } from "react";
 import { Radio, Send, Timer } from "lucide-react";
 import {
-  bitFromGap,
+  classifyGap,
   frameTiming,
   fromBits,
   isIpv4,
   normalizeOvert,
+  overtWords,
   parsePort,
   planBurst,
   reassembleOvert,
@@ -129,6 +130,7 @@ export function PauseApp() {
   const [busyId, setBusyId] = useState<StationId | null>(null);
   const [tape, setTape] = useState<TapePacket[]>([]);
   const [live, setLive] = useState<Record<StationId, LiveRx | null>>({ a: null, b: null });
+  const [etherOpen, setEtherOpen] = useState(true);
   const lockRef = useRef(false);
   const rxRef = useRef<Record<StationId, RxBuf | null>>({ a: null, b: null });
   const idleRef = useRef<Record<StationId, ReturnType<typeof setTimeout> | null>>({
@@ -136,13 +138,8 @@ export function PauseApp() {
     b: null,
   });
   const idRef = useRef(1);
-  const tapeEndRef = useRef<HTMLDivElement | null>(null);
   const stationsRef = useRef(stations);
   stationsRef.current = stations;
-
-  useEffect(() => {
-    tapeEndRef.current?.scrollIntoView({ block: "nearest" });
-  }, [tape.length]);
 
   useEffect(() => {
     const timers = idleRef.current;
@@ -192,7 +189,7 @@ export function PauseApp() {
     const timing = frameTiming(speed);
     const plan = planBurst(overt, covert, timing);
     if (reassembleOvert(plan.map((packet) => packet.payload)) !== overt) {
-      setStatus(id, "Кадр собрался неверно. Отправка остановлена.");
+      setStatus(id, "Фраза собралась неверно. Отправка остановлена.");
       return;
     }
 
@@ -229,7 +226,7 @@ export function PauseApp() {
       const now = performance.now();
       const measured = packet.gapMs === null ? null : now - previous;
       previous = now;
-      const decoded = measured === null ? null : bitFromGap(measured, timing.threshold);
+      const decoded = measured === null ? null : classifyGap(measured, timing);
       const row: TapePacket = {
         id: idRef.current++,
         burstId,
@@ -252,7 +249,7 @@ export function PauseApp() {
     await delay(timing.idle + 40);
     lockRef.current = false;
     setBusyId(null);
-    setStatus(id, `Кадр закрыт тишиной. Получатель — ${station.peerIp}:${peerPort}.`);
+    setStatus(id, `Передача закрыта тишиной. Получатель — ${station.peerIp}:${peerPort}.`);
   }
 
   function pushPacket(destId: StationId, row: TapePacket, timing: FrameTiming) {
@@ -353,7 +350,7 @@ export function PauseApp() {
       </div>
 
       <section className="rounded-xl border border-line bg-surface" aria-label="Эфир">
-        <div className="flex flex-wrap items-end justify-between gap-3 border-b border-line px-4 py-3">
+        <div className="flex flex-wrap items-end justify-between gap-3 px-4 py-3">
           <div>
             <h2 className="flex items-center gap-2 text-xl font-medium">
               <Radio className="size-4 text-accent" aria-hidden="true" />
@@ -363,16 +360,27 @@ export function PauseApp() {
               Бит читается по измеренной паузе, не по тому, что задумал отправитель.
             </p>
           </div>
-          <button
-            type="button"
-            className="font-mono text-xs text-muted underline-offset-4 hover:text-fg hover:underline disabled:opacity-40"
-            onClick={() => setTape([])}
-            disabled={tape.length === 0 || busyId !== null}
-          >
-            Очистить ленту
-          </button>
+          <div className="flex items-center gap-3">
+            <button
+              type="button"
+              className="font-mono text-xs text-muted underline-offset-4 hover:text-fg hover:underline"
+              aria-expanded={etherOpen}
+              onClick={() => setEtherOpen((open) => !open)}
+            >
+              {etherOpen ? "Свернуть" : "Развернуть"}
+            </button>
+            <button
+              type="button"
+              className="font-mono text-xs text-muted underline-offset-4 hover:text-fg hover:underline disabled:opacity-40"
+              onClick={() => setTape([])}
+              disabled={tape.length === 0 || busyId !== null}
+            >
+              Очистить ленту
+            </button>
+          </div>
         </div>
-        <div className="flex flex-col gap-4 px-4 py-4">
+        {etherOpen ? (
+        <div className="flex flex-col gap-4 border-t border-line px-4 py-4">
           {burst.length === 0 ? (
             <p className="py-6 text-center text-muted">Линия свободна. Отправьте фразу с любого компьютера.</p>
           ) : (
@@ -385,8 +393,8 @@ export function PauseApp() {
               </div>
               {burst.some((packet) => packet.kind === "carrier") ? (
                 <p className="text-sm text-pretty text-muted">
-                  После перевода строки та же фраза повторяется целиком: несущей паузе нужен ещё один пакет, а в
-                  чат повтор не попадает.
+                  Слов меньше, чем пауз для скрытых бит. Слова повторяются по кругу, в том же порядке. В чат
+                  повтор не попадает.
                 </p>
               ) : null}
               <ol className="flex max-h-80 flex-col gap-2 overflow-auto">
@@ -397,7 +405,7 @@ export function PauseApp() {
                     <li key={packet.id} className="rounded-lg border border-line bg-bg px-3 py-2">
                       {head ? (
                         <p className="mb-1 font-mono text-xs text-accent">
-                          кадр {packet.srcIp}:{packet.srcPort} → {packet.dstIp}:{packet.dstPort}
+                          {packet.srcIp}:{packet.srcPort} → {packet.dstIp}:{packet.dstPort}
                         </p>
                       ) : null}
                       <div className="flex flex-wrap items-baseline justify-between gap-2 font-mono text-xs text-muted">
@@ -406,8 +414,10 @@ export function PauseApp() {
                       </div>
                       <p className="mt-1 font-mono text-xs text-muted tabular-nums">
                         {packet.measuredMs === null
-                          ? "старт кадра, бита ещё нет"
-                          : `${packet.measuredMs.toFixed(0)} мс · бит ${packet.decodedBit ?? "—"}`}
+                          ? "первый пакет, бита ещё нет"
+                          : packet.intendedBit === null
+                            ? `${packet.measuredMs.toFixed(0)} мс · следующее слово, не бит`
+                            : `${packet.measuredMs.toFixed(0)} мс · бит ${packet.decodedBit ?? "—"}`}
                         {packet.decodedBit !== null &&
                         packet.intendedBit !== null &&
                         packet.decodedBit !== packet.intendedBit
@@ -420,22 +430,23 @@ export function PauseApp() {
               </ol>
             </>
           )}
-          <div ref={tapeEndRef} />
         </div>
+        ) : null}
       </section>
 
       <details className="rounded-xl border border-line bg-surface px-4 py-3">
-        <summary className="text-base font-medium">Как устроен кадр</summary>
+        <summary className="text-base font-medium">Как устроено</summary>
         <div className="mt-3 flex max-w-3xl flex-col gap-3 text-sm leading-relaxed text-pretty text-muted">
           <p>
-            Открытый текст режется на куски обычных символов. Конец строки — перевод строки в одной из
-            датаграмм, не число «длина = N». Если скрытым битам нужно больше пакетов, чем букв во фразе, та же
-            фраза повторяется после конца строки. Повтор виден в эфире и игнорируется при сборке чата.
+            Открытая фраза не режется. Каждое её слово — отдельная датаграмма целиком. Если скрытым битам нужно
+            больше пауз, чем слов, слова повторяются с начала и в том же порядке, не вразнобой. Конец первой
+            фразы — перевод строки в последнем её слове. Повтор виден в эфире и в переписку не попадает.
           </p>
           <p>
-            Скрытый текст переводится в байты UTF-8 и дальше в биты, старшим вперёд. Короткая пауза — 0, длинная —
-            1. Получатель закрывает кадр, когда тишина длиннее паузы «1»: заранее знать число символов не нужно.
-            Во входящих виден IP и порт источника из датаграммы.
+            На куски переводится только скрытый текст: байты UTF-8, затем биты, старшим вперёд. Короткая пауза —
+            0, длинная — 1. Пауза ещё длиннее, между лишними словами, битом не считается. Получатель заканчивает
+            приём, когда тишина длиннее этой паузы: заранее знать число символов не нужно. Во входящих виден IP и
+            порт источника из датаграммы.
           </p>
           <p>
             Это модель двух машин в одной сети: интервалы настоящие, бит решается по замеру. Страница браузера не
@@ -510,10 +521,12 @@ function StationCard({
   onClear: () => void;
 }) {
   const overt = normalizeOvert(station.overt);
+  const words = overtWords(overt);
   const bits = overt ? toBits(station.covert) : [];
-  const packets = overt ? bits.length + 1 : 0;
-  const avgMs =
-    bits.reduce((sum, bit) => sum + (bit ? timing.gap1 : timing.gap0), 0) + (bits.length > 0 ? timing.idle : 0);
+  const packets = words.length === 0 ? 0 : Math.max(words.length, bits.length + 1);
+  const bitGaps = bits.reduce((sum, bit) => sum + (bit ? timing.gap1 : timing.gap0), 0);
+  const padGaps = Math.max(0, packets - 1 - bits.length) * timing.pad;
+  const avgMs = packets === 0 ? 0 : bitGaps + padGaps + timing.idle;
 
   return (
     <section className="flex flex-col gap-4 rounded-xl border border-line bg-surface p-4" aria-label={station.title}>
@@ -603,8 +616,10 @@ function StationCard({
           {packets === 0
             ? "Нужна открытая фраза — это и есть обычный UDP-трафик."
             : bits.length === 0
-              ? "Одна датаграмма с текстом. Скрытого канала нет."
-              : `${packets} датаграмм · ${bits.length} бит · около ${(avgMs / 1000).toFixed(1)} с. Длина в пакет не пишется.`}
+              ? packets === 1
+                ? "Одна датаграмма со словом целиком. Скрытого канала нет."
+                : `${packets} датаграмм, по одному слову. Скрытого канала нет.`
+              : `${packets} датаграмм · ${bits.length} бит · около ${(avgMs / 1000).toFixed(1)} с. Слова не режутся.`}
         </p>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -709,7 +724,13 @@ function GapBar({ packet }: { packet: TapePacket }) {
   const pct = Math.max(12, Math.min(100, (packet.measuredMs / (packet.gap1 * 1.15)) * 100));
   const shifted =
     packet.decodedBit !== null && packet.intendedBit !== null && packet.decodedBit !== packet.intendedBit;
-  const tone = packet.dropped ? "bg-line" : packet.decodedBit === 1 ? "bg-accent" : "bg-fg/45";
+  const tone = packet.dropped
+    ? "bg-line"
+    : packet.intendedBit === null
+      ? "bg-line"
+      : packet.decodedBit === 1
+        ? "bg-accent"
+        : "bg-fg/45";
   return (
     <div
       className={`w-1.5 shrink-0 rounded-sm ${tone} ${shifted ? "outline outline-1 outline-fg" : ""}`}
