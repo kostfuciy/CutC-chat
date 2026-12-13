@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""
-Terminal chat. Open text is ordinary UDP. The hidden line is the pause between packets.
+"""Terminal chat. Open text is ordinary UDP. The hidden line is the pause between packets.
 
 Same shape as icmpchat: both sides name the other host with --peer.
 
@@ -22,8 +21,10 @@ import time
 
 GAP0 = 0.036
 GAP1 = 0.120
+PAD = 0.200
 IDLE = 0.280
-THRESHOLD = (GAP0 + GAP1) / 2
+MID01 = (GAP0 + GAP1) / 2
+MID1PAD = (GAP1 + PAD) / 2
 
 print_lock = threading.Lock()
 
@@ -53,43 +54,49 @@ def from_bits(bits: list[int]) -> str:
     return raw.decode("utf-8", errors="replace")
 
 
-def even_split(chars: list[str], count: int) -> list[str]:
-    base, extra = divmod(len(chars), count)
-    packets: list[str] = []
-    cursor = 0
-    for _ in range(count):
-        take = base + (1 if extra > 0 else 0)
-        if extra > 0:
-            extra -= 1
-        packets.append("".join(chars[cursor : cursor + take]))
-        cursor += take
-    return packets
+def classify_gap(gap: float) -> int | None:
+    if gap < MID01:
+        return 0
+    if gap < MID1PAD:
+        return 1
+    return None
 
 
 def plan_burst(overt: str, covert: str) -> list[tuple[bytes, float | None]]:
     text = normalize_overt(overt)
     if not text:
         raise ValueError("открытое сообщение пустое")
+    words = text.split(" ")
     bits = to_bits(covert)
-    count = len(bits) + 1
-    chars = list(text)
-    if len(chars) + 1 <= count:
-        payloads = chars + ["\n"]
-        payloads.extend([text] * (count - len(payloads)))
-    else:
-        payloads = even_split(chars + ["\n"], count)
-    planned: list[tuple[bytes, float | None]] = [(payloads[0].encode("utf-8"), None)]
-    for index, bit in enumerate(bits, start=1):
-        planned.append((payloads[index].encode("utf-8"), GAP1 if bit else GAP0))
+    count = max(len(words), len(bits) + 1)
+    payloads: list[str] = []
+    for index in range(count):
+        word = words[index % len(words)]
+        payloads.append(word + ("\n" if index == len(words) - 1 else ""))
+    planned: list[tuple[bytes, float | None]] = []
+    for index, payload in enumerate(payloads):
+        encoded = payload.encode("utf-8")
+        if index == 0:
+            planned.append((encoded, None))
+        elif index - 1 < len(bits):
+            planned.append((encoded, GAP1 if bits[index - 1] else GAP0))
+        else:
+            planned.append((encoded, PAD))
     return planned
 
 
 def reassemble(payloads: list[bytes]) -> str:
-    joined = b"".join(payloads)
-    end = joined.find(b"\n")
-    overt_raw = joined if end < 0 else joined[:end]
-    overt = overt_raw.decode("utf-8", errors="replace").strip()
-    return overt
+    words: list[str] = []
+    for raw in payloads:
+        text = raw.decode("utf-8", errors="replace")
+        if "\n" in text:
+            word = text.split("\n", 1)[0]
+            if word:
+                words.append(word)
+            break
+        if text:
+            words.append(text)
+    return " ".join(words).strip()
 
 
 def sleep_for(seconds: float) -> None:
@@ -144,7 +151,9 @@ class Receiver:
                 self.frames[addr] = frame
             else:
                 gap = now - frame["last"]
-                frame["bits"].append(1 if gap > THRESHOLD else 0)
+                bit = classify_gap(gap)
+                if bit is not None:
+                    frame["bits"].append(bit)
             frame["last"] = now
             frame["payloads"].append(data)
             timer = frame["timer"]
