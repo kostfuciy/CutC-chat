@@ -1,0 +1,408 @@
+#!/usr/bin/env python3
+"""CutC-chat — terminal chat carried in the pauses between UDP packets.
+
+Direct mode talks to one peer. Relay mode joins a room. --key seals the
+hidden line. The UDP payloads stay an ordinary cover phrase.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import os
+import secrets
+import socket
+import sys
+import threading
+import time
+
+GAP0 = 0.036
+GAP1 = 0.120
+PAD = 0.200
+IDLE = 0.280
+MID01 = (GAP0 + GAP1) / 2
+MID1PAD = (GAP1 + PAD) / 2
+ACK_WAIT = 0.75
+KEEPALIVE = 20.0
+
+print_lock = threading.Lock()
+
+
+def normalize(text: str) -> str:
+    return " ".join(text.replace("\r", " ").replace("\n", " ").split())
+
+
+def to_bits(data: bytes) -> list[int]:
+    bits: list[int] = []
+    for byte in data:
+        for shift in range(7, -1, -1):
+            bits.append((byte >> shift) & 1)
+    return bits
+
+
+def bits_to_bytes(bits: list[int]) -> bytes:
+    usable = len(bits) - (len(bits) % 8)
+    raw = bytearray()
+    for index in range(0, usable, 8):
+        value = 0
+        for bit in bits[index : index + 8]:
+            value = (value << 1) | bit
+        raw.append(value)
+    return bytes(raw)
+
+
+def classify_gap(gap: float) -> int | None:
+    if gap < MID01:
+        return 0
+    if gap < MID1PAD:
+        return 1
+    return None
+
+
+def plan_burst(cover: str, hidden: bytes) -> list[tuple[bytes, float | None]]:
+    words = normalize(cover).split(" ")
+    if not words or words == [""]:
+        raise ValueError("cover phrase is empty")
+    bits = to_bits(hidden)
+    count = max(len(words), len(bits) + 1)
+    planned: list[tuple[bytes, float | None]] = []
+    for index in range(count):
+        word = words[index % len(words)]
+        if index == len(words) - 1:
+            word += "\n"
+        encoded = word.encode("utf-8")
+        if index == 0:
+            planned.append((encoded, None))
+        elif index - 1 < len(bits):
+            planned.append((encoded, GAP1 if bits[index - 1] else GAP0))
+        else:
+            planned.append((encoded, PAD))
+    return planned
+
+
+def split_hidden(text: str) -> tuple[str, str]:
+    nick, sep, message = text.partition("\n")
+    if not sep:
+        return "anon", text
+    return nick or "anon", message
+
+
+def derive_key(passphrase: str) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), b"cutc-terminal-v1", 20000, dklen=32)
+
+
+def xor_stream(key: bytes, nonce: bytes, data: bytes) -> bytes:
+    out = bytearray()
+    offset = 0
+    counter = 0
+    while offset < len(data):
+        block = hmac.new(key, b"s" + nonce + counter.to_bytes(2, "big"), hashlib.sha256).digest()
+        counter += 1
+        take = min(32, len(data) - offset)
+        for i in range(take):
+            out.append(data[offset + i] ^ block[i])
+        offset += take
+    return bytes(out)
+
+
+def seal(key: bytes, plain: bytes) -> bytes:
+    nonce = os.urandom(4)
+    cipher = xor_stream(key, nonce, plain)
+    tag = hmac.new(key, b"t" + nonce + cipher, hashlib.sha256).digest()[:4]
+    return b"\x01" + nonce + tag + cipher
+
+
+def unseal(key: bytes, blob: bytes) -> bytes | None:
+    if len(blob) < 9 or blob[0] != 1:
+        return None
+    nonce, tag, cipher = blob[1:5], blob[5:9], blob[9:]
+    expect = hmac.new(key, b"t" + nonce + cipher, hashlib.sha256).digest()[:4]
+    if not hmac.compare_digest(tag, expect):
+        return None
+    return xor_stream(key, nonce, cipher)
+
+
+def sleep_for(seconds: float) -> None:
+    end = time.perf_counter() + seconds
+    while True:
+        left = end - time.perf_counter()
+        if left <= 0:
+            return
+        time.sleep(left)
+
+
+def write_out(text: str) -> None:
+    with print_lock:
+        sys.stdout.write(text)
+        sys.stdout.flush()
+
+
+def paint(text: str, code: str, enabled: bool) -> str:
+    if not enabled:
+        return text
+    return f"\033[{code}m{text}\033[0m"
+
+
+def banner(lines: list[tuple[str, str]], color: bool) -> str:
+    width = 46
+    rule = "═" * width
+    body = [paint("╔" + rule + "╗", "36", color)]
+    for text, code in lines:
+        shown = text[:width].ljust(width)
+        body.append(paint("║", "36", color) + paint(shown, code, color) + paint("║", "36", color))
+    body.append(paint("╚" + rule + "╝", "36", color))
+    return "\n".join(body) + "\n"
+
+
+class Session:
+    def __init__(self, sock: socket.socket, accept_ip: str, key: bytes | None, color: bool) -> None:
+        self.sock = sock
+        self.accept_ip = accept_ip
+        self.key = key
+        self.color = color
+        self.frames: dict[object, dict] = {}
+        self.pending: dict[object, str] = {}
+        self.lock = threading.Lock()
+        self.running = True
+        self.ack = threading.Event()
+        self.wait_id = ""
+
+    def start(self) -> None:
+        threading.Thread(target=self._loop, name="cutc-recv", daemon=True).start()
+
+    def stop(self) -> None:
+        self.running = False
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+    def _loop(self) -> None:
+        while self.running:
+            try:
+                data, addr = self.sock.recvfrom(4096)
+            except OSError:
+                return
+            if addr[0] != self.accept_ip:
+                continue
+            now = time.perf_counter()
+            if data.startswith(b"@") and len(data) > 6 and data[5:6] == b" ":
+                key = data[1:5].decode("ascii", "replace")
+                payload = data[6:]
+                reply = addr
+            else:
+                key = addr
+                payload = data
+                reply = addr
+            if payload.startswith(b"CUTCID "):
+                self.pending[key] = payload[7:].decode("ascii", "replace").strip()
+                continue
+            if payload.startswith(b"CUTCACK"):
+                got = payload[8:].decode("ascii", "replace").strip()
+                if got and got == self.wait_id:
+                    self.ack.set()
+                continue
+            if payload.startswith(b"CUTC"):
+                continue
+            self._push(key, payload, now, reply)
+
+    def _push(self, key: object, payload: bytes, now: float, reply: tuple[str, int]) -> None:
+        with self.lock:
+            frame = self.frames.get(key)
+            if frame is None:
+                frame = {
+                    "bits": [],
+                    "last": None,
+                    "timer": None,
+                    "msg_id": self.pending.pop(key, ""),
+                    "reply": reply,
+                }
+                self.frames[key] = frame
+            elif frame["last"] is not None:
+                bit = classify_gap(now - frame["last"])
+                if bit is not None:
+                    frame["bits"].append(bit)
+            frame["last"] = now
+            frame["reply"] = reply
+            timer = frame["timer"]
+            if timer is not None:
+                timer.cancel()
+            timer = threading.Timer(IDLE, self._flush, args=(key,))
+            timer.daemon = True
+            frame["timer"] = timer
+            timer.start()
+
+    def _flush(self, key: object) -> None:
+        with self.lock:
+            frame = self.frames.pop(key, None)
+        if not frame:
+            return
+        msg_id = frame["msg_id"]
+        ack = f"CUTCACK {msg_id}".encode() if msg_id else b"CUTCACK"
+        try:
+            self.sock.sendto(ack, frame["reply"])
+        except OSError:
+            pass
+        raw = bits_to_bytes(frame["bits"])
+        if self.key is not None:
+            opened = unseal(self.key, raw)
+            if opened is None:
+                return
+            raw = opened
+        elif raw.startswith(b"\x01"):
+            return
+        try:
+            text = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            return
+        nick, message = split_hidden(text)
+        if not message:
+            return
+        clock = time.strftime("%H:%M:%S")
+        line = (
+            f"\n{paint(clock, '2', self.color)}  "
+            f"{paint(nick, '33', self.color)}: {message}\n"
+            f"{paint('>', '36', self.color)} "
+        )
+        write_out(line)
+
+    def send_line(self, dest: tuple[str, int], cover: str, hidden: bytes) -> bool:
+        msg_id = secrets.token_hex(2)
+        self.wait_id = msg_id
+        self.ack.clear()
+        self.sock.sendto(f"CUTCID {msg_id}".encode(), dest)
+        for payload, gap in plan_burst(cover, hidden):
+            if gap is not None:
+                sleep_for(gap)
+            self.sock.sendto(payload, dest)
+        sleep_for(IDLE + 0.04)
+        return self.ack.wait(ACK_WAIT)
+
+
+def valid_room(room: str) -> bool:
+    if not 1 <= len(room) <= 32:
+        return False
+    return all(ch.isalnum() or ch in "_.-" for ch in room)
+
+
+def parse_args() -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        prog="cutc.py",
+        usage="cutc.py [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key <passphrase>]",
+    )
+    parser.add_argument("--peer", default="", help="peer IP for direct mode")
+    parser.add_argument("--relay", default="", help="relay IP for a room")
+    parser.add_argument("--name", default="anon")
+    parser.add_argument("--room", default="lobby")
+    parser.add_argument("--key", default="", help="passphrase; seals the hidden line")
+    parser.add_argument("--cover", default="status ok")
+    parser.add_argument("--bind", default="0.0.0.0")
+    parser.add_argument("--port", type=int, default=12000)
+    parser.add_argument("--peer-port", type=int, default=None, help="peer or relay UDP port")
+    parser.add_argument("--verbose", action="store_true", help="log relay keepalives to stderr")
+    args = parser.parse_args()
+    if not args.peer and not args.relay:
+        parser.error("usage: cutc.py [--peer <ip> | --relay <ip>] [--name <nick>] [--room <name>] [--key <passphrase>]")
+    if args.peer and args.relay:
+        parser.error("cutc.py: --peer and --relay are mutually exclusive; pass only one")
+    if not valid_room(args.room):
+        parser.error("room must be 1–32 characters: letters, digits, . _ -")
+    remote_port = args.peer_port or args.port
+    for label, value in (("port", args.port), ("peer-port", remote_port)):
+        if not 1 <= value <= 65535:
+            parser.error(f"{label} must be from 1 to 65535")
+    if not normalize(args.cover):
+        parser.error("cover phrase is empty")
+    args.remote_port = remote_port
+    return args
+
+
+def main() -> int:
+    args = parse_args()
+    nick = args.name.replace("\n", " ").strip() or "anon"
+    color = sys.stdout.isatty()
+    key = derive_key(args.key) if args.key else None
+    remote_ip = args.relay or args.peer
+    dest = (remote_ip, args.remote_port)
+
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((args.bind, args.port))
+    except OSError as error:
+        print(f"cannot bind {args.bind}:{args.port}: {error}", file=sys.stderr)
+        return 1
+
+    session = Session(sock, remote_ip, key, color)
+    session.start()
+
+    if args.relay:
+        where = f"via relay {args.relay}:{args.remote_port}"
+        room_line = f"  room    {args.room}"
+        join = f"CUTCJOIN {args.room}".encode()
+
+        def keepalive() -> None:
+            while session.running:
+                try:
+                    sock.sendto(join, dest)
+                except OSError:
+                    return
+                if args.verbose:
+                    print("CutC-chat: keepalive sent", file=sys.stderr)
+                time.sleep(KEEPALIVE)
+
+        try:
+            sock.sendto(join, dest)
+        except OSError as error:
+            print(f"cannot reach relay: {error}", file=sys.stderr)
+            session.stop()
+            return 1
+        if args.verbose:
+            print("CutC-chat: initial keepalive sent", file=sys.stderr)
+        threading.Thread(target=keepalive, name="cutc-join", daemon=True).start()
+    else:
+        where = f"peer {args.peer}:{args.remote_port}"
+        room_line = ""
+
+    cipher = "payload encryption: on" if key else "payload encryption: off"
+    rows = [
+        ("  ◆  CUTC-CHAT", "1;36"),
+        ("  pauses between UDP packets", "36"),
+        ("", ""),
+        (f'  chatting as "{nick}"', "37"),
+        (f"  {where}", ""),
+    ]
+    if room_line:
+        rows.append((room_line, ""))
+    rows.append((f"  cover   {normalize(args.cover)}", ""))
+    rows.append((f"  {cipher}", "32" if key else "2"))
+    write_out(banner(rows, color))
+
+    prompt = paint("> ", "36", color)
+    try:
+        while True:
+            line = input(prompt)
+            if not line:
+                continue
+            plain = f"{nick}\n{line}".encode("utf-8")
+            hidden = seal(key, plain) if key else plain
+            try:
+                delivered = session.send_line(dest, args.cover, hidden)
+            except ValueError as error:
+                write_out(paint(f"✗ ({error})\n", "31", color))
+                continue
+            except OSError as error:
+                write_out(paint(f"✗ ({error})\n", "31", color))
+                continue
+            mark = "✓\n" if delivered else "✗ (no reply)\n"
+            write_out(paint(mark, "32" if delivered else "31", color))
+    except (EOFError, KeyboardInterrupt):
+        write_out("\n")
+        return 0
+    finally:
+        session.stop()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
