@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """CutC-chat — terminal chat carried in the pauses between UDP packets.
 
-Direct mode talks to one peer. Relay mode joins a room. --key seals the
-hidden line and the cover packets (ChaCha20-Poly1305). With --key the
-cover after the visible line is random text, split into 80–200 byte UDP
-payloads. Without --key a fixed filler phrase is repeated.
+Direct mode talks to one peer. Relay mode joins a room. --key seals only
+the cover packets (ChaCha20-Poly1305). The hidden line is not encrypted:
+it is the raw UTF-8 bits, one packet pause per bit. With --key the cover
+after the visible line is random text in 80–200 byte UDP payloads.
 """
 
 from __future__ import annotations
@@ -18,10 +18,13 @@ import sys
 import threading
 import time
 
-GAP0 = 0.036
-GAP1 = 0.120
-PAD = 0.200
-IDLE = 0.280
+# Pauses sit in the same range as ordinary UDP pacing (games, voice):
+# bit 0 is a short gap, bit 1 is about 3x longer, pad/idle close the frame.
+# Spread stays wide enough that a few milliseconds of LAN jitter does not flip a bit.
+GAP0 = 0.016
+GAP1 = 0.048
+PAD = 0.096
+IDLE = 0.150
 MID01 = (GAP0 + GAP1) / 2
 MID1PAD = (GAP1 + PAD) / 2
 ACK_WAIT = 0.75
@@ -156,21 +159,6 @@ def aead():
 
 def derive_key(passphrase: str) -> bytes:
     return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), b"cutc-terminal-v1", 20000, dklen=32)
-
-
-def seal(key: bytes, plain: bytes) -> bytes:
-    nonce = os.urandom(12)
-    token = aead()(key).encrypt(nonce, plain, b"cutc-hidden")
-    return b"\x01" + nonce + token
-
-
-def unseal(key: bytes, blob: bytes) -> bytes | None:
-    if len(blob) < 29 or blob[0] != 1:
-        return None
-    try:
-        return aead()(key).decrypt(blob[1:13], blob[13:], b"cutc-hidden")
-    except Exception:
-        return None
 
 
 def seal_cover(key: bytes, plain: bytes) -> bytes:
@@ -317,12 +305,7 @@ class Session:
             pass
         raw = bits_to_bytes(frame["bits"])
         hidden = ""
-        if self.key is not None:
-            if raw:
-                opened = unseal(self.key, raw)
-                if opened is not None:
-                    hidden = opened.decode("utf-8", "replace")
-        elif raw and not raw.startswith(b"\x01"):
+        if raw:
             hidden = raw.decode("utf-8", "replace")
         visible = b"".join(frame["parts"]).split(b"\n", 1)[0].decode("utf-8", "replace").strip()
         if not visible and not hidden:
@@ -370,7 +353,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument(
         "--key",
         default="",
-        help="passphrase; ChaCha20-Poly1305 plus random cover packets of 80-200 bytes",
+        help="passphrase; encrypts cover packets only (ChaCha20-Poly1305) and fills them with random text, 80-200 bytes",
     )
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=12000)
@@ -462,8 +445,7 @@ def main() -> int:
             if not overt and not secret:
                 continue
             visible = f"{nick}: {overt}" if overt else nick
-            hidden_plain = secret.encode("utf-8")
-            hidden = seal(key, hidden_plain) if key and hidden_plain else hidden_plain
+            hidden = secret.encode("utf-8")
             try:
                 delivered = session.send_line(dest, visible, hidden)
             except ValueError as error:
