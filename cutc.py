@@ -68,16 +68,20 @@ def classify_gap(gap: float) -> int | None:
     return None
 
 
-def plan_burst(cover: str, hidden: bytes, key: bytes | None) -> list[tuple[bytes, float | None]]:
+def plan_burst(visible: str, hidden: bytes, key: bytes | None) -> list[tuple[bytes, float | None]]:
     bits = to_bits(hidden)
-    count = len(bits) + 1 + MARGIN
-    sizes = [plain_len(index, key is not None) for index in range(count)]
-    blob = cover_source(cover, sum(sizes))
+    encrypted = key is not None
+    head_len = len(visible.encode("utf-8")) + 1
+    count = max(len(bits) + 1 + (MARGIN if bits else 0), 1)
+    sizes = [plain_len(index, encrypted) for index in range(count)]
+    while sum(sizes) < head_len:
+        sizes.append(plain_len(len(sizes), encrypted))
+    blob = cover_source(visible, sum(sizes))
     cursor = 0
     planned: list[tuple[bytes, float | None]] = []
     for index, size in enumerate(sizes):
         piece, cursor = take_chunk(blob, cursor, size)
-        payload = seal_cover(key, piece) if key is not None else piece
+        payload = seal_cover(key, piece) if encrypted else piece
         if index == 0:
             gap = None
         elif index - 1 < len(bits):
@@ -95,15 +99,19 @@ def plain_len(index: int, encrypted: bool) -> int:
     return wire
 
 
-def cover_source(cover: str, need: int) -> bytes:
-    text = normalize(cover)
-    if len(text) < COVER_SHORT:
-        text = f"{text} {FILLER}".strip() if text else FILLER
-    raw = text.encode("utf-8")
+def cover_source(visible: str, need: int) -> bytes:
+    raw = visible.encode("utf-8") + b"\n"
     filler = FILLER.encode("utf-8")
     while len(raw) < need:
         raw += b" " + filler
     return raw
+
+
+def split_user_line(line: str) -> tuple[str, str]:
+    if "|" not in line:
+        return line.strip(), ""
+    overt, hidden = line.split("|", 1)
+    return overt.strip(), hidden.strip()
 
 
 def take_chunk(blob: bytes, cursor: int, size: int) -> tuple[bytes, int]:
@@ -149,11 +157,15 @@ def seal_cover(key: bytes, plain: bytes) -> bytes:
     return b"\x02" + nonce + token
 
 
-def split_hidden(text: str) -> tuple[str, str]:
-    nick, sep, message = text.partition("\n")
-    if not sep:
-        return "anon", text
-    return nick or "anon", message
+def open_cover(key: bytes | None, payload: bytes) -> bytes | None:
+    if key is None:
+        return payload
+    if len(payload) < 29 or payload[0] != 2:
+        return None
+    try:
+        return aead()(key).decrypt(payload[1:13], payload[13:], b"cutc-cover")
+    except Exception:
+        return None
 
 
 def sleep_for(seconds: float) -> None:
@@ -246,6 +258,7 @@ class Session:
             if frame is None:
                 frame = {
                     "bits": [],
+                    "parts": [],
                     "last": None,
                     "timer": None,
                     "msg_id": self.pending.pop(key, ""),
@@ -258,6 +271,9 @@ class Session:
                     frame["bits"].append(bit)
             frame["last"] = now
             frame["reply"] = reply
+            opened = open_cover(self.key, payload)
+            if opened is not None:
+                frame["parts"].append(opened)
             timer = frame["timer"]
             if timer is not None:
                 timer.cancel()
@@ -278,34 +294,35 @@ class Session:
         except OSError:
             pass
         raw = bits_to_bytes(frame["bits"])
+        hidden = ""
         if self.key is not None:
-            opened = unseal(self.key, raw)
-            if opened is None:
-                return
-            raw = opened
-        elif raw.startswith(b"\x01"):
-            return
-        try:
-            text = raw.decode("utf-8")
-        except UnicodeDecodeError:
-            return
-        nick, message = split_hidden(text)
-        if not message:
+            if raw:
+                opened = unseal(self.key, raw)
+                if opened is not None:
+                    hidden = opened.decode("utf-8", "replace")
+        elif raw and not raw.startswith(b"\x01"):
+            hidden = raw.decode("utf-8", "replace")
+        visible = b"".join(frame["parts"]).split(b"\n", 1)[0].decode("utf-8", "replace").strip()
+        if not visible and not hidden:
             return
         clock = time.strftime("%H:%M:%S")
-        line = (
-            f"\n{paint(clock, '2', self.color)}  "
-            f"{paint(nick, '33', self.color)}: {message}\n"
-            f"{paint('>', '36', self.color)} "
-        )
-        write_out(line)
+        name, sep, rest = visible.partition(": ")
+        if sep:
+            shown = f"{paint(clock, '2', self.color)}  {paint(name, '33', self.color)}: {rest}\n"
+        elif visible:
+            shown = f"{paint(clock, '2', self.color)}  {visible}\n"
+        else:
+            shown = ""
+        if hidden:
+            shown += f"         скрыто: {hidden}\n"
+        write_out(f"\n{shown}{paint('>', '36', self.color)} ")
 
-    def send_line(self, dest: tuple[str, int], cover: str, hidden: bytes) -> bool:
+    def send_line(self, dest: tuple[str, int], visible: str, hidden: bytes) -> bool:
         msg_id = secrets.token_hex(2)
         self.wait_id = msg_id
         self.ack.clear()
         self.sock.sendto(f"CUTCID {msg_id}".encode(), dest)
-        for payload, gap in plan_burst(cover, hidden, self.key):
+        for payload, gap in plan_burst(visible, hidden, self.key):
             if gap is not None:
                 sleep_for(gap)
             self.sock.sendto(payload, dest)
@@ -329,7 +346,6 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--name", default="anon")
     parser.add_argument("--room", default="lobby")
     parser.add_argument("--key", default="", help="passphrase; ChaCha20-Poly1305 for the hidden line and cover packets")
-    parser.add_argument("--cover", default="", help="optional cover text; generated when omitted or shorter than 80 characters")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=12000)
     parser.add_argument("--peer-port", type=int, default=None, help="peer or relay UDP port")
@@ -406,7 +422,7 @@ def main() -> int:
     ]
     if room_line:
         rows.append((room_line, ""))
-    rows.append((f"  cover   {normalize(args.cover) or 'auto'}", ""))
+    rows.append(("  line    open | hidden", ""))
     rows.append((f"  {cipher}", "32" if key else "2"))
     write_out(banner(rows, color))
 
@@ -416,10 +432,14 @@ def main() -> int:
             line = input(prompt)
             if not line:
                 continue
-            plain = f"{nick}\n{line}".encode("utf-8")
-            hidden = seal(key, plain) if key else plain
+            overt, secret = split_user_line(line)
+            if not overt and not secret:
+                continue
+            visible = f"{nick}: {overt}" if overt else nick
+            hidden_plain = secret.encode("utf-8")
+            hidden = seal(key, hidden_plain) if key and hidden_plain else hidden_plain
             try:
-                delivered = session.send_line(dest, args.cover, hidden)
+                delivered = session.send_line(dest, visible, hidden)
             except ValueError as error:
                 write_out(paint(f"✗ ({error})\n", "31", color))
                 continue
