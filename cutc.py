@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import argparse
 import hashlib
-import hmac
 import os
 import secrets
 import socket
@@ -25,6 +24,15 @@ MID01 = (GAP0 + GAP1) / 2
 MID1PAD = (GAP1 + PAD) / 2
 ACK_WAIT = 0.75
 KEEPALIVE = 20.0
+COVER_LO = 96
+COVER_HI = 176
+COVER_SHORT = 80
+MARGIN = 4
+FILLER = (
+    "link is up and the path looks ordinary from this side of the lan. "
+    "clocks agree and nothing unusual is sitting in the queue right now. "
+    "status nominal, nodes answer, and the next report should look the same. "
+)
 
 print_lock = threading.Lock()
 
@@ -60,25 +68,85 @@ def classify_gap(gap: float) -> int | None:
     return None
 
 
-def plan_burst(cover: str, hidden: bytes) -> list[tuple[bytes, float | None]]:
-    words = normalize(cover).split(" ")
-    if not words or words == [""]:
-        raise ValueError("cover phrase is empty")
+def plan_burst(cover: str, hidden: bytes, key: bytes | None) -> list[tuple[bytes, float | None]]:
     bits = to_bits(hidden)
-    count = max(len(words), len(bits) + 1)
+    count = len(bits) + 1 + MARGIN
+    sizes = [plain_len(index, key is not None) for index in range(count)]
+    blob = cover_source(cover, sum(sizes))
+    cursor = 0
     planned: list[tuple[bytes, float | None]] = []
-    for index in range(count):
-        word = words[index % len(words)]
-        if index == len(words) - 1:
-            word += "\n"
-        encoded = word.encode("utf-8")
+    for index, size in enumerate(sizes):
+        piece, cursor = take_chunk(blob, cursor, size)
+        payload = seal_cover(key, piece) if key is not None else piece
         if index == 0:
-            planned.append((encoded, None))
+            gap = None
         elif index - 1 < len(bits):
-            planned.append((encoded, GAP1 if bits[index - 1] else GAP0))
+            gap = GAP1 if bits[index - 1] else GAP0
         else:
-            planned.append((encoded, PAD))
+            gap = PAD
+        planned.append((payload, gap))
     return planned
+
+
+def plain_len(index: int, encrypted: bool) -> int:
+    wire = COVER_LO + ((index * 37) % (COVER_HI - COVER_LO + 1))
+    if encrypted:
+        return wire - 29
+    return wire
+
+
+def cover_source(cover: str, need: int) -> bytes:
+    text = normalize(cover)
+    if len(text) < COVER_SHORT:
+        text = f"{text} {FILLER}".strip() if text else FILLER
+    raw = text.encode("utf-8")
+    filler = FILLER.encode("utf-8")
+    while len(raw) < need:
+        raw += b" " + filler
+    return raw
+
+
+def take_chunk(blob: bytes, cursor: int, size: int) -> tuple[bytes, int]:
+    piece = bytearray(blob[cursor : cursor + size])
+    if len(piece) < size:
+        piece.extend(b" " + FILLER.encode())
+        del piece[size:]
+    if piece.startswith(b"CUTC") or piece.startswith(b"@"):
+        piece[:5] = b"note "
+    return bytes(piece), cursor + size
+
+
+def aead():
+    try:
+        from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
+    except ImportError as error:
+        raise SystemExit("для --key нужен пакет cryptography: pip install cryptography") from error
+    return ChaCha20Poly1305
+
+
+def derive_key(passphrase: str) -> bytes:
+    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), b"cutc-terminal-v1", 20000, dklen=32)
+
+
+def seal(key: bytes, plain: bytes) -> bytes:
+    nonce = os.urandom(12)
+    token = aead()(key).encrypt(nonce, plain, b"cutc-hidden")
+    return b"\x01" + nonce + token
+
+
+def unseal(key: bytes, blob: bytes) -> bytes | None:
+    if len(blob) < 29 or blob[0] != 1:
+        return None
+    try:
+        return aead()(key).decrypt(blob[1:13], blob[13:], b"cutc-hidden")
+    except Exception:
+        return None
+
+
+def seal_cover(key: bytes, plain: bytes) -> bytes:
+    nonce = os.urandom(12)
+    token = aead()(key).encrypt(nonce, plain, b"cutc-cover")
+    return b"\x02" + nonce + token
 
 
 def split_hidden(text: str) -> tuple[str, str]:
@@ -86,41 +154,6 @@ def split_hidden(text: str) -> tuple[str, str]:
     if not sep:
         return "anon", text
     return nick or "anon", message
-
-
-def derive_key(passphrase: str) -> bytes:
-    return hashlib.pbkdf2_hmac("sha256", passphrase.encode("utf-8"), b"cutc-terminal-v1", 20000, dklen=32)
-
-
-def xor_stream(key: bytes, nonce: bytes, data: bytes) -> bytes:
-    out = bytearray()
-    offset = 0
-    counter = 0
-    while offset < len(data):
-        block = hmac.new(key, b"s" + nonce + counter.to_bytes(2, "big"), hashlib.sha256).digest()
-        counter += 1
-        take = min(32, len(data) - offset)
-        for i in range(take):
-            out.append(data[offset + i] ^ block[i])
-        offset += take
-    return bytes(out)
-
-
-def seal(key: bytes, plain: bytes) -> bytes:
-    nonce = os.urandom(4)
-    cipher = xor_stream(key, nonce, plain)
-    tag = hmac.new(key, b"t" + nonce + cipher, hashlib.sha256).digest()[:4]
-    return b"\x01" + nonce + tag + cipher
-
-
-def unseal(key: bytes, blob: bytes) -> bytes | None:
-    if len(blob) < 9 or blob[0] != 1:
-        return None
-    nonce, tag, cipher = blob[1:5], blob[5:9], blob[9:]
-    expect = hmac.new(key, b"t" + nonce + cipher, hashlib.sha256).digest()[:4]
-    if not hmac.compare_digest(tag, expect):
-        return None
-    return xor_stream(key, nonce, cipher)
 
 
 def sleep_for(seconds: float) -> None:
@@ -272,7 +305,7 @@ class Session:
         self.wait_id = msg_id
         self.ack.clear()
         self.sock.sendto(f"CUTCID {msg_id}".encode(), dest)
-        for payload, gap in plan_burst(cover, hidden):
+        for payload, gap in plan_burst(cover, hidden, self.key):
             if gap is not None:
                 sleep_for(gap)
             self.sock.sendto(payload, dest)
@@ -295,8 +328,8 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--relay", default="", help="relay IP for a room")
     parser.add_argument("--name", default="anon")
     parser.add_argument("--room", default="lobby")
-    parser.add_argument("--key", default="", help="passphrase; seals the hidden line")
-    parser.add_argument("--cover", default="status ok")
+    parser.add_argument("--key", default="", help="passphrase; ChaCha20-Poly1305 for the hidden line and cover packets")
+    parser.add_argument("--cover", default="", help="optional cover text; generated when omitted or shorter than 80 characters")
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=12000)
     parser.add_argument("--peer-port", type=int, default=None, help="peer or relay UDP port")
@@ -312,8 +345,6 @@ def parse_args() -> argparse.Namespace:
     for label, value in (("port", args.port), ("peer-port", remote_port)):
         if not 1 <= value <= 65535:
             parser.error(f"{label} must be from 1 to 65535")
-    if not normalize(args.cover):
-        parser.error("cover phrase is empty")
     args.remote_port = remote_port
     return args
 
@@ -375,7 +406,7 @@ def main() -> int:
     ]
     if room_line:
         rows.append((room_line, ""))
-    rows.append((f"  cover   {normalize(args.cover)}", ""))
+    rows.append((f"  cover   {normalize(args.cover) or 'auto'}", ""))
     rows.append((f"  {cipher}", "32" if key else "2"))
     write_out(banner(rows, color))
 
