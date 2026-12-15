@@ -2,7 +2,9 @@
 """CutC-chat — terminal chat carried in the pauses between UDP packets.
 
 Direct mode talks to one peer. Relay mode joins a room. --key seals the
-hidden line. The UDP payloads stay an ordinary cover phrase.
+hidden line and the cover packets (ChaCha20-Poly1305). With --key the
+cover after the visible line is random text, split into 80–200 byte UDP
+payloads. Without --key a fixed filler phrase is repeated.
 """
 
 from __future__ import annotations
@@ -24,15 +26,16 @@ MID01 = (GAP0 + GAP1) / 2
 MID1PAD = (GAP1 + PAD) / 2
 ACK_WAIT = 0.75
 KEEPALIVE = 20.0
-COVER_LO = 96
-COVER_HI = 176
-COVER_SHORT = 80
+COVER_LO = 80
+COVER_HI = 200
+AEAD_OVERHEAD = 29  # 0x02 + 12-byte nonce + 16-byte Poly1305 tag
 MARGIN = 4
 FILLER = (
     "link is up and the path looks ordinary from this side of the lan. "
     "clocks agree and nothing unusual is sitting in the queue right now. "
     "status nominal, nodes answer, and the next report should look the same. "
 )
+COVER_ALPHABET = b"abcdefghijklmnopqrstuvwxyz0123456789"
 
 print_lock = threading.Lock()
 
@@ -76,12 +79,14 @@ def plan_burst(visible: str, hidden: bytes, key: bytes | None) -> list[tuple[byt
     sizes = [plain_len(index, encrypted) for index in range(count)]
     while sum(sizes) < head_len:
         sizes.append(plain_len(len(sizes), encrypted))
-    blob = cover_source(visible, sum(sizes))
+    blob = cover_source(visible, sum(sizes), auto=encrypted)
     cursor = 0
     planned: list[tuple[bytes, float | None]] = []
     for index, size in enumerate(sizes):
         piece, cursor = take_chunk(blob, cursor, size)
         payload = seal_cover(key, piece) if encrypted else piece
+        if encrypted and not (COVER_LO <= len(payload) <= COVER_HI):
+            raise ValueError(f"cover packet is {len(payload)} bytes, want {COVER_LO}-{COVER_HI}")
         if index == 0:
             gap = None
         elif index - 1 < len(bits):
@@ -93,18 +98,35 @@ def plan_burst(visible: str, hidden: bytes, key: bytes | None) -> list[tuple[byt
 
 
 def plain_len(index: int, encrypted: bool) -> int:
-    wire = COVER_LO + ((index * 37) % (COVER_HI - COVER_LO + 1))
+    span = COVER_HI - COVER_LO + 1
     if encrypted:
-        return wire - 29
+        wire = COVER_LO + secrets.randbelow(span)
+        return wire - AEAD_OVERHEAD
+    wire = COVER_LO + ((index * 37) % span)
     return wire
 
 
-def cover_source(visible: str, need: int) -> bytes:
-    raw = visible.encode("utf-8") + b"\n"
-    filler = FILLER.encode("utf-8")
-    while len(raw) < need:
-        raw += b" " + filler
-    return raw
+def random_cover(need: int) -> bytes:
+    """Printable cover long enough for every remaining byte of the burst."""
+    if need <= 0:
+        return b""
+    out = bytearray()
+    while len(out) < need:
+        width = 4 + secrets.randbelow(8)
+        word = bytes(COVER_ALPHABET[secrets.randbelow(len(COVER_ALPHABET))] for _ in range(width))
+        if out:
+            out.append(0x20)
+        out.extend(word)
+    return bytes(out[:need])
+
+
+def cover_source(visible: str, need: int, auto: bool) -> bytes:
+    raw = bytearray(visible.encode("utf-8") + b"\n")
+    if len(raw) >= need:
+        return bytes(raw[:need])
+    missing = need - len(raw)
+    raw.extend(random_cover(missing) if auto else (b" " + FILLER.encode("utf-8")) * (missing // len(FILLER) + 2))
+    return bytes(raw[:need])
 
 
 def split_user_line(line: str) -> tuple[str, str]:
@@ -117,7 +139,7 @@ def split_user_line(line: str) -> tuple[str, str]:
 def take_chunk(blob: bytes, cursor: int, size: int) -> tuple[bytes, int]:
     piece = bytearray(blob[cursor : cursor + size])
     if len(piece) < size:
-        piece.extend(b" " + FILLER.encode())
+        piece.extend(random_cover(size - len(piece) + 8))
         del piece[size:]
     if piece.startswith(b"CUTC") or piece.startswith(b"@"):
         piece[:5] = b"note "
@@ -345,7 +367,11 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--relay", default="", help="relay IP for a room")
     parser.add_argument("--name", default="anon")
     parser.add_argument("--room", default="lobby")
-    parser.add_argument("--key", default="", help="passphrase; ChaCha20-Poly1305 for the hidden line and cover packets")
+    parser.add_argument(
+        "--key",
+        default="",
+        help="passphrase; ChaCha20-Poly1305 plus random cover packets of 80-200 bytes",
+    )
     parser.add_argument("--bind", default="0.0.0.0")
     parser.add_argument("--port", type=int, default=12000)
     parser.add_argument("--peer-port", type=int, default=None, help="peer or relay UDP port")
@@ -412,7 +438,7 @@ def main() -> int:
         where = f"peer {args.peer}:{args.remote_port}"
         room_line = ""
 
-    cipher = "payload encryption: on" if key else "payload encryption: off"
+    cipher = "payload encryption: on (random cover)" if key else "payload encryption: off"
     rows = [
         ("  ◆  CUTC-CHAT", "1;36"),
         ("  pauses between UDP packets", "36"),
